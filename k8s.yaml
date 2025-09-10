@@ -1,0 +1,202 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mongodb-example
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongo-pvc
+  namespace: mongodb-example
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb
+  namespace: mongodb-example
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: mongodb }
+  template:
+    metadata:
+      labels: { app: mongodb }
+    spec:
+      containers:
+        - name: mongodb
+          image: mongodb/mongodb-community-server:latest
+          ports:
+            - containerPort: 27017
+          volumeMounts:
+            - name: mongo-data
+              mountPath: /data/db
+          readinessProbe:
+            exec:
+              command: ["mongosh", "--quiet", "mongodb://localhost:27017", "--eval", "db.adminCommand('ping')"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["mongosh", "--quiet", "mongodb://localhost:27017", "--eval", "db.adminCommand('ping')"]
+            initialDelaySeconds: 20
+            periodSeconds: 20
+      volumes:
+        - name: mongo-data
+          persistentVolumeClaim:
+            claimName: mongo-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb
+  namespace: mongodb-example
+spec:
+  selector: { app: mongodb }
+  ports:
+    - name: mongo
+      port: 27017
+      targetPort: 27017
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb-server
+  namespace: mongodb-example
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: mongodb-server }
+  template:
+    metadata:
+      labels: { app: mongodb-server }
+    spec:
+      containers:
+        - name: server
+          image: benchvue/mongodb-server:latest
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "5050"
+            - name: ATLAS_URI
+              value: "mongodb://mongodb:27017/myFirstDatabase"
+          ports:
+            - containerPort: 5050
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5050
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5050
+            initialDelaySeconds: 20
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb-server
+  namespace: mongodb-example
+spec:
+  selector: { app: mongodb-server }
+  ports:
+    - name: http
+      port: 5050
+      targetPort: 5050
+      nodePort: 30050
+  type: NodePort
+---
+# Nginx config that proxies /api to the server service inside the cluster
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: client-nginx-conf
+  namespace: mongodb-example
+data:
+  default.conf: |
+    server {
+      listen 80;
+      server_name _;
+
+      root /usr/share/nginx/html;
+      index index.html;
+
+      # Static assets
+      location ~* \.(?:js|css|png|jpg|jpeg|gif|svg|ico|woff2?)$ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+      }
+
+      # API proxy -> K8s service
+      location /api/ {
+        proxy_pass http://mongodb-server.mongodb-example.svc.cluster.local:5050/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+      }
+
+      # CRA SPA fallback
+      location / {
+        try_files $uri /index.html;
+      }
+
+      gzip on;
+      gzip_types text/css application/javascript application/json image/svg+xml text/plain;
+      gzip_min_length 1024;
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb-client-app
+  namespace: mongodb-example
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: mongodb-client-app }
+  template:
+    metadata:
+      labels: { app: mongodb-client-app }
+    spec:
+      containers:
+        - name: client
+          image: benchvue/mongodb-client-app:latest
+          ports:
+            - containerPort: 80
+          volumeMounts:
+            - name: client-nginx
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+      volumes:
+        - name: client-nginx
+          configMap:
+            name: client-nginx-conf
+            items:
+              - key: default.conf
+                path: default.conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb-client-app
+  namespace: mongodb-example
+spec:
+  selector: { app: mongodb-client-app }
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      nodePort: 30080
+  type: NodePort
